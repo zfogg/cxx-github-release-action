@@ -83,6 +83,7 @@ jobs:
         env:
           RELEASE_OS: ${{ matrix.os }}
           RELEASE_ARCH: ${{ matrix.arch }}
+          RUSTFLAGS: ${{ matrix.os == 'windows' && '-Clinker=lld-link' || '' }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -94,6 +95,7 @@ jobs:
       - name: Build, test, verify, and package
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          RUSTFLAGS: ${{ matrix.os == 'windows' && '-Clinker=lld-link' || '' }}
         shell: bash
         run: |
           set -euxo pipefail
