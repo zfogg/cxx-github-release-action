@@ -88,6 +88,11 @@ jobs:
         run: |
           set -euxo pipefail
           mkdir -p dist
+          if [ '${{ matrix.os }}' = windows ]; then
+            toolchain=$(cygpath -u "$VCToolsInstallDir")
+            export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$toolchain/bin/Hostx64/x64/link.exe")"
+            export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$toolchain/bin/Hostx64/arm64/link.exe")"
+          fi
           bash '${{ inputs.build_script }}' \
             --os '${{ matrix.os }}' \
             --arch '${{ matrix.arch }}' \
