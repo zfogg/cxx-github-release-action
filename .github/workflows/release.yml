@@ -11,6 +11,11 @@ on:
         description: Release tag; defaults to the pushed tag
         required: false
         type: string
+      artifact_prefix:
+        description: Prefix for platform artifact names
+        required: false
+        default: release
+        type: string
       publish:
         description: Publish the collected ZIPs as a GitHub release
         required: false
@@ -56,6 +61,8 @@ jobs:
             bash scripts/install-deps.sh '${{ matrix.os }}'
           fi
       - name: Build, test, verify, and package
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         shell: bash
         run: |
           set -euxo pipefail
@@ -66,7 +73,7 @@ jobs:
             --output "$PWD/dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.os }}-${{ matrix.arch }}
+          name: ${{ inputs.artifact_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.zip
           if-no-files-found: error
 
