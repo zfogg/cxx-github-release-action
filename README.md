@@ -1,4 +1,4 @@
-# cxx-github-release
+# cxx-github-release-action
 
 Reusable GitHub Actions workflow for C and C++ library releases.
 
