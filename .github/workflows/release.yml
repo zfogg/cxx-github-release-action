@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       build_script:
-        description: Repository-relative script that builds and writes ZIPs to the output directory
+        description: Repository-relative script that builds and writes release assets to the output directory
         required: true
         type: string
       release_tag:
@@ -17,10 +17,28 @@ on:
         default: release
         type: string
       publish:
-        description: Publish the collected ZIPs as a GitHub release
+        description: Publish the collected assets as a GitHub release
         required: false
         default: false
         type: boolean
+
+      attest:
+        description: Generate GitHub provenance attestations for release assets and selected archive members
+        required: false
+        default: false
+        type: boolean
+      attest_files:
+        description: Newline-separated glob patterns for files inside release archives or files in dist
+        required: false
+        default: ''
+        type: string
+    secrets:
+      gpg_private_key:
+        description: ASCII-armored private GPG key; enables detached signatures when supplied
+        required: false
+      gpg_passphrase:
+        description: Passphrase protecting the private key
+        required: false
 
 concurrency:
   group: release-${{ github.repository }}-${{ inputs.release_tag || github.ref }}
@@ -77,7 +95,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact_prefix }}-${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/*.zip
+          path: dist/*
           if-no-files-found: error
 
   publish:
@@ -86,23 +104,113 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Verify archive set and create checksums
+      - name: Prepare release assets and attestation subjects
+        id: prepare
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+          ATTEST_FILES: ${{ inputs.attest_files }}
+          ENABLE_ATTEST: ${{ inputs.attest }}
         run: |
-          set -euxo pipefail
-          test "$(find dist -name '*.zip' | wc -l)" -eq 6
-          (cd dist && sha256sum *.zip > SHA256SUMS)
+          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import os
+          from pathlib import Path, PurePosixPath
+          import shutil
+          import tarfile
+          import zipfile
+
+          dist = Path('dist')
+          assets = sorted(p for p in dist.iterdir() if p.is_file())
+          if not assets:
+              raise SystemExit('No release assets found')
+          if len(assets) != len(list(dist.iterdir())):
+              raise SystemExit('Release output must contain only files')
+          if any(p.name == 'SHA256SUMS' or p.name.endswith('.asc') for p in assets):
+              raise SystemExit('SHA256SUMS and .asc names are reserved for generated assets')
+          patterns = [line.strip() for line in os.environ['ATTEST_FILES'].splitlines() if line.strip()]
+          if patterns and os.environ['ENABLE_ATTEST'] != 'true':
+              raise SystemExit('attest_files requires attest: true')
+          matches = set()
+          subjects = [str(p.resolve()) for p in assets]
+          root = Path(os.environ['RUNNER_TEMP']) / 'release-attestation-members'
+          root.mkdir()
+          def wanted(name):
+              found = [pattern for pattern in patterns if fnmatch.fnmatchcase(name, pattern)]
+              matches.update(found)
+              return bool(found)
+          def copy_member(name, source, directory):
+              path = PurePosixPath(name)
+              if path.is_absolute() or '..' in path.parts or chr(92) in name or not path.parts:
+                  raise SystemExit(f'Unsafe archive member: {name}')
+              target = directory.joinpath(*path.parts)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              if target.exists():
+                  raise SystemExit(f'Duplicate archive member: {name}')
+              with target.open('wb') as out:
+                  shutil.copyfileobj(source, out)
+              subjects.append(str(target.resolve()))
+          if patterns:
+              for index, asset in enumerate(assets):
+                  wanted(asset.name)
+                  directory = root / str(index)
+                  if zipfile.is_zipfile(asset):
+                      with zipfile.ZipFile(asset) as archive:
+                          for member in archive.infolist():
+                              if not member.is_dir() and wanted(member.filename):
+                                  with archive.open(member) as source:
+                                      copy_member(member.filename, source, directory)
+                  elif tarfile.is_tarfile(asset):
+                      with tarfile.open(asset) as archive:
+                          for member in archive:
+                              if member.isfile() and wanted(member.name):
+                                  with archive.extractfile(member) as source:
+                                      copy_member(member.name, source, directory)
+              missing = set(patterns) - matches
+              if missing:
+                  raise SystemExit('Attestation patterns matched no files: ' + ', '.join(sorted(missing)))
+          if len(subjects) > 1024:
+              raise SystemExit('actions/attest supports at most 1024 subjects')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('subjects<<RELEASE_SUBJECTS_EOF\n' + '\n'.join(subjects) + '\nRELEASE_SUBJECTS_EOF\n')
+          PY
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/release-SHA256SUMS")
+          mv "$RUNNER_TEMP/release-SHA256SUMS" dist/SHA256SUMS
+      - name: Attest release assets and selected files
+        if: inputs.attest
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.prepare.outputs.subjects }}
+      - name: Sign release assets
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.gpg_private_key }}
+          GPG_PASSPHRASE: ${{ secrets.gpg_passphrase }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            if [ -n "$GPG_PASSPHRASE" ]; then echo 'gpg_passphrase requires gpg_private_key' >&2; exit 1; fi
+            exit 0
+          fi
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill all || true; rm -rf "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          unset GPG_PRIVATE_KEY
+          for asset in dist/*; do
+            [ -f "$asset" ] || continue
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --armor --detach-sign --output "$asset.asc" "$asset" 3<<<"$GPG_PASSPHRASE"
+          done
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          files: |
-            dist/*.zip
-            dist/SHA256SUMS
+          files: dist/*
