@@ -90,6 +90,11 @@ jobs:
           mkdir -p dist
           if [ '${{ matrix.os }}' = windows ]; then
             toolchain=$(cygpath -u "$VCToolsInstallDir")
+            if [ '${{ matrix.arch }}' = arm64 ]; then
+              export PATH="$toolchain/bin/Hostarm64/arm64:$PATH"
+            else
+              export PATH="$toolchain/bin/Hostx64/x64:$PATH"
+            fi
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$toolchain/bin/Hostx64/x64/link.exe")"
             export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="$(cygpath -w "$toolchain/bin/Hostx64/arm64/link.exe")"
           fi
