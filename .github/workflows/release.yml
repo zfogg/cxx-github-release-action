@@ -1,4 +1,4 @@
-name: Reusable C/C++ release
+name: C/CPP GitHub release
 
 on:
   workflow_call:
